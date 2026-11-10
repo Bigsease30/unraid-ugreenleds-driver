@@ -2,6 +2,14 @@
 # UGREEN NAS LED daemon for Unraid
 # Based on ich777/unraid-ugreenleds-driver and miskcoo/ugreen_leds_controller
 # Community-maintained fork for Unraid 7.3.x and later.
+#
+# Two ways to talk to the LED controller (setting LED_BACKEND):
+#   kernel    - the led-ugreen kernel module (must be built for each Unraid kernel)
+#   userspace - plain I2C writes with i2c-tools through the stock i2c-dev/i2c-i801
+#               modules; needs no custom kernel module, so it survives Unraid updates
+#   auto      - (default) kernel if a module exists for the running kernel,
+#               otherwise userspace
+# Both send the controller exactly the same commands.
 
 LOCKFILE="/var/run/ugreen-leds.lock"
 CONFIG="/boot/config/plugins/ugreenleds-driver/settings.cfg"
@@ -21,7 +29,6 @@ echo $$ > "${LOCKFILE}"
 
 exit-ugreen-leds() {
   [[ "$(cat "${LOCKFILE}" 2>/dev/null)" == "$$" ]] && rm -f "${LOCKFILE}"
-  [[ -n "${netdev_check_pid}" ]] && kill "${netdev_check_pid}" 2>/dev/null
 }
 trap 'exit-ugreen-leds' EXIT
 trap 'exit 0' TERM INT
@@ -29,6 +36,7 @@ trap 'exit 0' TERM INT
 # ---------------------------------------------------------------------------
 # settings (with defaults, so an older settings.cfg missing keys still works)
 # ---------------------------------------------------------------------------
+LED_BACKEND="auto"
 MAPPING_METHOD="ata"
 DISK_SERIAL=""
 COLOR_DISK_HEALTH="255 255 255"
@@ -36,6 +44,7 @@ COLOR_DISK_ACTIVITY="0 255 0"
 BRIGHTNESS_DISK_LEDS="255"
 COLOR_DISK_UNAVAIL="255 0 0"
 LED_REFRESH_INTERVAL="0.5"
+ACTIVITY_HOLD="1"
 CHECK_DISK_ONLINE_INTERVAL="5"
 CHECK_GATEWAY_CONNECTIVITY="true"
 COLOR_NETDEV_NORMAL="255 165 0"
@@ -47,6 +56,7 @@ COLOR_NETDEV_LINK_10000="0 0 255"
 COLOR_NETDEV_GATEWAY_UNREACHABLE="255 0 0"
 CHECK_NETDEV_INTERVAL="30"
 NETDEV_INTERFACE=""
+I2C_BUS_NAME="SMBus I801 adapter"
 # shellcheck source=/dev/null
 [[ -f "${CONFIG}" ]] && source "${CONFIG}"
 
@@ -57,6 +67,9 @@ read -r -a serial_map <<< "${DISK_SERIAL}"
 # ata number, $> ls -l /sys/block
 ata_map=("ata1" "ata2" "ata3" "ata4" "ata5" "ata6" "ata7" "ata8")
 led_map=(disk1 disk2 disk3 disk4 disk5 disk6 disk7 disk8)
+
+# LED ids used by the controller
+declare -A LED_ID=([power]=0 [netdev]=1 [disk1]=2 [disk2]=3 [disk3]=4 [disk4]=5 [disk5]=6 [disk6]=7 [disk7]=8 [disk8]=9)
 
 # ---------------------------------------------------------------------------
 # network interface: explicit setting > Unraid network.cfg > first br/bond/eth
@@ -76,7 +89,22 @@ fi
 # helpers
 # ---------------------------------------------------------------------------
 find_i2c_bus() {
-  i2cdetect -l 2>/dev/null | grep "SMBus I801 adapter" | grep -Po "i2c-\d+" | head -1
+  i2cdetect -l 2>/dev/null | grep "${I2C_BUS_NAME}" | grep -Po "i2c-\d+" | head -1
+}
+
+get_i2c_bus() {
+  /sbin/modprobe i2c-dev
+  I2C_DEV="$(find_i2c_bus)"
+  if [[ -z "${I2C_DEV}" ]]; then
+    /sbin/modprobe i2c-i801
+    sleep 1
+    I2C_DEV="$(find_i2c_bus)"
+  fi
+  if [[ -z "${I2C_DEV}" ]]; then
+    log "Error: ${I2C_BUS_NAME} not found, cannot reach LED controller"
+    exit 1
+  fi
+  I2C_BUS="${I2C_DEV#i2c-}"
 }
 
 wait_for_leds() {
@@ -89,24 +117,104 @@ wait_for_leds() {
   return 1
 }
 
-default_modules() {
-  /sbin/modprobe i2c-dev
+# ---------------------------------------------------------------------------
+# userspace backend: the same I2C protocol the led-ugreen kernel driver speaks
+#   write:  I2C block write, command = led id, 12 bytes:
+#           id a0 01 00 00 CMD P1 P2 P3 P4 CKSUM_HI CKSUM_LO
+#           CKSUM = 0xa1 + CMD + P1 + P2 + P3 + P4
+#           CMD 01 brightness(P1) | 02 color(P1..P3=r,g,b) | 03 on/off(P1)
+#               04 blink(P1P2 = cycle ms, P3P4 = on ms) | 05 breath
+#   ack:    read byte 0x80 == 1 means the last command was accepted
+#   status: I2C block read of 11 bytes at 0x81 + id
+# ---------------------------------------------------------------------------
+declare -A U_AVAIL U_COLOR U_MODE U_BRIGHT
+
+u_write() { # id cmd p1 p2 p3 p4
+  local id=$1 cmd=$2 p1=${3:-0} p2=${4:-0} p3=${5:-0} p4=${6:-0} try ck
+  ck=$(( 0xa1 + cmd + p1 + p2 + p3 + p4 ))
+  for try in 1 2 3 4 5; do
+    [[ ${try} -gt 1 ]] && sleep 0.03
+    if i2cset -y "${I2C_BUS}" 0x3a "${id}" "${id}" 0xa0 0x01 0x00 0x00 \
+         "${cmd}" "${p1}" "${p2}" "${p3}" "${p4}" $(( (ck >> 8) & 0xff )) $(( ck & 0xff )) i 2>/dev/null; then
+      sleep 0.002
+      [[ "$(i2cget -y "${I2C_BUS}" 0x3a 0x80 b 2>/dev/null)" == "0x01" ]] && return 0
+    fi
+  done
+  log "Warning: LED controller did not accept command ${cmd} for led id ${id}"
+  return 1
+}
+
+u_probe() { # id -> 0 if this LED exists (valid status block)
+  local id=$1 raw sum=0 i
+  local -a b
+  raw="$(i2cget -y "${I2C_BUS}" 0x3a $(( 0x81 + id )) i 11 2>/dev/null)" || return 1
+  read -r -a b <<< "${raw}"
+  [[ ${#b[@]} -eq 11 ]] || return 1
+  for i in 0 1 2 3 4 5 6 7 8; do sum=$(( sum + b[i] )); done
+  [[ ${sum} -ne 0 && ${sum} -eq $(( (b[9] << 8) | b[10] )) && $(( b[0] )) -le 3 ]]
+}
+
+# ---------------------------------------------------------------------------
+# backend-neutral LED operations (name = power|netdev|diskN)
+# ---------------------------------------------------------------------------
+led_exists() {
+  if [[ "${BACKEND}" == kernel ]]; then [[ -d "/sys/class/leds/$1" ]]
+  else [[ -n "${U_AVAIL[$1]}" ]]; fi
+}
+
+led_color() { # name "r g b"
+  if [[ "${BACKEND}" == kernel ]]; then
+    echo "$2" > "/sys/class/leds/$1/color" 2>/dev/null
+  else
+    [[ "${U_COLOR[$1]}" == "$2" ]] && return 0
+    local r g b; read -r r g b <<< "$2"
+    if [[ $((r + g + b)) -eq 0 ]]; then led_off "$1"; return; fi
+    u_write "${LED_ID[$1]}" 0x02 "${r}" "${g}" "${b}" 0 && U_COLOR[$1]="$2"
+  fi
+}
+
+led_brightness() { # name value  (userspace: brightness only, mode unchanged)
+  if [[ "${BACKEND}" == kernel ]]; then
+    echo "$2" > "/sys/class/leds/$1/brightness" 2>/dev/null
+  else
+    [[ "${U_BRIGHT[$1]}" == "$2" ]] && return 0
+    u_write "${LED_ID[$1]}" 0x01 "$2" && U_BRIGHT[$1]="$2"
+  fi
+}
+
+led_solid() { # name  (userspace: steady on)
+  [[ "${U_MODE[$1]}" == on ]] && return 0
+  u_write "${LED_ID[$1]}" 0x03 1 && U_MODE[$1]=on
+}
+
+led_off() { # name
+  if [[ "${BACKEND}" == kernel ]]; then
+    echo none > "/sys/class/leds/$1/trigger" 2>/dev/null
+    echo 0 > "/sys/class/leds/$1/brightness" 2>/dev/null
+  else
+    [[ "${U_MODE[$1]}" == off ]] && return 0
+    u_write "${LED_ID[$1]}" 0x03 0 && U_MODE[$1]=off
+  fi
+}
+
+led_blink() { # name on_ms off_ms  (userspace: hardware blink)
+  local on=$2 cycle=$(( $2 + $3 ))
+  [[ "${U_MODE[$1]}" == "blink ${on} ${cycle}" ]] && return 0
+  u_write "${LED_ID[$1]}" 0x04 $(( cycle >> 8 )) $(( cycle & 0xff )) $(( on >> 8 )) $(( on & 0xff )) \
+    && U_MODE[$1]="blink ${on} ${cycle}"
+}
+
+# ---------------------------------------------------------------------------
+# backend setup
+# ---------------------------------------------------------------------------
+setup_kernel_backend() {
   if ! /sbin/modprobe led-ugreen; then
     log "Error: could not load led-ugreen kernel module for kernel $(uname -r)"
-    exit 1
+    return 1
   fi
-  I2C_DEV="$(find_i2c_bus)"
-  if [[ -z "${I2C_DEV}" ]]; then
-    /sbin/modprobe i2c-i801
-    sleep 1
-    I2C_DEV="$(find_i2c_bus)"
-  fi
-  if [[ -z "${I2C_DEV}" ]]; then
-    log "Error: SMBus I801 adapter not found, cannot attach LED controller"
-    exit 1
-  fi
+  get_i2c_bus
   # only register the client once (restarting the daemon must not add a duplicate)
-  if [[ ! -e "/sys/bus/i2c/devices/${I2C_DEV#i2c-}-003a" ]]; then
+  if [[ ! -e "/sys/bus/i2c/devices/${I2C_BUS}-003a" ]]; then
     echo "led-ugreen 0x3a" > "/sys/bus/i2c/devices/${I2C_DEV}/new_device" 2>/dev/null
   fi
   /sbin/modprobe ledtrig-oneshot
@@ -115,31 +223,77 @@ default_modules() {
     log "Error: LED controller did not appear in /sys/class/leds"
     exit 1
   fi
+  BACKEND=kernel
+}
+
+setup_userspace_backend() {
+  get_i2c_bus
+  # if the kernel driver owns the controller, release it first
+  if [[ -e "/sys/bus/i2c/devices/${I2C_BUS}-003a" ]]; then
+    echo 0x3a > "/sys/bus/i2c/devices/${I2C_DEV}/delete_device" 2>/dev/null
+    sleep 0.5
+  fi
+  local name n=0
+  for name in power netdev "${led_map[@]}"; do
+    if u_probe "${LED_ID[$name]}"; then U_AVAIL[$name]=1; n=$((n + 1)); fi
+  done
+  if [[ ${n} -eq 0 ]]; then
+    log "Error: no LEDs answered on ${I2C_DEV} address 0x3a"
+    exit 1
+  fi
+  BACKEND=userspace
+  # same initial state the kernel driver sets when it loads
+  for name in "${!U_AVAIL[@]}"; do
+    led_brightness "${name}" 128
+    led_color "${name}" "255 255 255"
+  done
+  led_exists power && led_solid power
+  log "Info: userspace LED control on ${I2C_DEV} (${n} LEDs found), no kernel module needed"
+}
+
+kernel_module_available() {
+  modinfo led-ugreen >/dev/null 2>&1
+}
+
+setup_backend() {
+  case "${LED_BACKEND}" in
+    kernel)
+      setup_kernel_backend || exit 1;;
+    userspace)
+      setup_userspace_backend;;
+    *)
+      if kernel_module_available && setup_kernel_backend; then :
+      else
+        log "Info: no led-ugreen kernel module for kernel $(uname -r), using userspace LED control"
+        setup_userspace_backend
+      fi;;
+  esac
+  log "Info: LED backend: ${BACKEND}"
 }
 
 default_netdevmon() {
-  [[ -d /sys/class/leds/netdev && -n "${INTERFACE}" ]] || return 0
-  echo netdev > /sys/class/leds/netdev/trigger
-  echo "${INTERFACE}" > /sys/class/leds/netdev/device_name
-  echo 1 > /sys/class/leds/netdev/link
-  echo 1 > /sys/class/leds/netdev/tx
-  echo 1 > /sys/class/leds/netdev/rx
-  echo 500 > /sys/class/leds/netdev/interval
+  led_exists netdev && [[ -n "${INTERFACE}" ]] || return 0
+  if [[ "${BACKEND}" == kernel ]]; then
+    echo netdev > /sys/class/leds/netdev/trigger
+    echo "${INTERFACE}" > /sys/class/leds/netdev/device_name
+    echo 1 > /sys/class/leds/netdev/link
+    echo 1 > /sys/class/leds/netdev/tx
+    echo 1 > /sys/class/leds/netdev/rx
+    echo 500 > /sys/class/leds/netdev/interval
+  else
+    led_brightness netdev 255
+  fi
   log "Info: network LED follows ${INTERFACE}"
 }
 
 dxp480t_static() {
-  /sbin/modprobe i2c-dev
-  sleep 1
-  local bus
-  bus="$(find_i2c_bus | cut -d '-' -f2)"
-  [[ -z "${bus}" ]] && { log "Error: SMBus I801 adapter not found"; exit 1; }
+  get_i2c_bus
   ## Set status led to static white
-  i2cset -y "${bus}" 0x26 0xa0 1 b # red off
-  i2cset -y "${bus}" 0x26 0xa0 2 b # white off
-  i2cset -y "${bus}" 0x26 0xb1 2 b # white on
-  i2cset -y "${bus}" 0x26 0x51 0 b # Slow Flash off
-  i2cset -y "${bus}" 0x26 0x50 0 b # Permanently on
+  i2cset -y "${I2C_BUS}" 0x26 0xa0 1 b # red off
+  i2cset -y "${I2C_BUS}" 0x26 0xa0 2 b # white off
+  i2cset -y "${I2C_BUS}" 0x26 0xb1 2 b # white on
+  i2cset -y "${I2C_BUS}" 0x26 0x51 0 b # Slow Flash off
+  i2cset -y "${I2C_BUS}" 0x26 0x50 0 b # Permanently on
 }
 
 # link speed of the interface; bridges report no speed, so fall back to a member port
@@ -159,7 +313,7 @@ link_speed() {
   echo "${speed}"
 }
 
-set_netdev_color() {
+netdev_link_color() {
   local color=""
   case "$(link_speed "$1")" in
     100) color="${COLOR_NETDEV_LINK_100}";;
@@ -168,8 +322,20 @@ set_netdev_color() {
     5000) color="${COLOR_NETDEV_LINK_5000}";;
     10000) color="${COLOR_NETDEV_LINK_10000}";;
   esac
-  [[ -z "${color}" ]] && color="${COLOR_NETDEV_NORMAL}"
-  echo "${color}" > /sys/class/leds/netdev/color
+  echo "${color:-${COLOR_NETDEV_NORMAL}}"
+}
+
+# network LED color: link speed, or red when the gateway does not answer
+netdev_wanted_color() {
+  if [[ "${CHECK_GATEWAY_CONNECTIVITY}" == "true" ]]; then
+    local gw
+    gw="$(ip route | awk '/^default/ { print $3; exit }')"
+    if [[ -z "${gw}" ]] || ! ping -q -c 1 -W 1 "${gw}" >/dev/null 2>&1; then
+      echo "${COLOR_NETDEV_GATEWAY_UNREACHABLE}"
+      return
+    fi
+  fi
+  netdev_link_color "${INTERFACE}"
 }
 
 # ---------------------------------------------------------------------------
@@ -197,7 +363,7 @@ case "${product_name}" in
     exit 1
     ;;
 esac
-default_modules
+setup_backend
 default_netdevmon
 
 # ---------------------------------------------------------------------------
@@ -237,87 +403,124 @@ _tmp_arr=("${!_tmp_str}")
 
 for i in "${!led_map[@]}"; do
   led=${led_map[i]}
-  [[ -d /sys/class/leds/${led} ]] || continue
+  led_exists "${led}" || continue
   key="${_tmp_arr[i]}"
   if [[ -n "${key}" && -v "dev_map[${key}]" && -f "/sys/class/block/${dev_map[${key}]}/stat" ]]; then
-    echo oneshot > "/sys/class/leds/${led}/trigger"
-    echo 1 > "/sys/class/leds/${led}/invert"
-    echo 100 > "/sys/class/leds/${led}/delay_on"
-    echo 100 > "/sys/class/leds/${led}/delay_off"
-    echo "${COLOR_DISK_HEALTH}" > "/sys/class/leds/${led}/color"
-    echo "${BRIGHTNESS_DISK_LEDS}" > "/sys/class/leds/${led}/brightness"
+    if [[ "${BACKEND}" == kernel ]]; then
+      echo oneshot > "/sys/class/leds/${led}/trigger"
+      echo 1 > "/sys/class/leds/${led}/invert"
+      echo 100 > "/sys/class/leds/${led}/delay_on"
+      echo 100 > "/sys/class/leds/${led}/delay_off"
+      led_color "${led}" "${COLOR_DISK_HEALTH}"
+      led_brightness "${led}" "${BRIGHTNESS_DISK_LEDS}"
+    else
+      led_color "${led}" "${COLOR_DISK_HEALTH}"
+      led_brightness "${led}" "${BRIGHTNESS_DISK_LEDS}"
+      led_solid "${led}"
+    fi
     devices[${led}]=${dev_map[${key}]}
   else
     # turn off the LED if no disk is installed in this slot
-    echo none > "/sys/class/leds/${led}/trigger"
-    echo 0 > "/sys/class/leds/${led}/brightness"
+    led_off "${led}"
   fi
 done
 
 # ---------------------------------------------------------------------------
-# background: gateway / link speed -> network LED color
+# main loop: disk activity, disk online check and network LED in one place,
+# so nothing writes to the controller concurrently and colors can never
+# overwrite each other.
+#
+#   disk idle    -> solid COLOR_DISK_HEALTH (white)
+#   disk busy    -> blinking COLOR_DISK_ACTIVITY (green), reverts once idle
+#   disk offline -> solid COLOR_DISK_UNAVAIL (red), stays until the daemon restarts
+#   network      -> color by link speed (red if the gateway does not answer);
+#                   kernel: the netdev trigger blinks it on traffic
+#                   userspace: blinks on traffic, solid when idle, off when link is down
+#
+# Commands are only sent when something changes.
 # ---------------------------------------------------------------------------
-if [[ "${CHECK_GATEWAY_CONNECTIVITY}" == "true" && -d /sys/class/leds/netdev && -n "${INTERFACE}" ]]; then
-(
-  trap - EXIT
-  while true; do
-    gw="$(ip route | awk '/^default/ { print $3; exit }')"
-    if [[ -n "${gw}" ]] && ping -q -c 1 -W 1 "${gw}" >/dev/null 2>&1; then
-      set_netdev_color "${INTERFACE}"
-    else
-      echo "${COLOR_NETDEV_GATEWAY_UNREACHABLE}" > /sys/class/leds/netdev/color
-    fi
-    sleep "${CHECK_NETDEV_INTERVAL}"
-  done
-) &
-netdev_check_pid=$!
-elif [[ -d /sys/class/leds/netdev && -n "${INTERFACE}" ]]; then
-  set_netdev_color "${INTERFACE}"
-fi
+# keep the activity indication for ACTIVITY_HOLD seconds after the last I/O,
+# so bursty activity shows as a steady blink instead of flickering on and off
+HOLD_POLLS="$(awk -v h="${ACTIVITY_HOLD}" -v i="${LED_REFRESH_INTERVAL}" 'BEGIN { n = int(h / i + 0.999); print (n < 1 ? 1 : n) }')"
 
-# ---------------------------------------------------------------------------
-# foreground: disk activity + disk online check (one loop, so the activity
-# color and the "offline" color can never overwrite each other)
-#
-#   idle    -> solid COLOR_DISK_HEALTH (white)
-#   busy    -> blinking COLOR_DISK_ACTIVITY (green), reverts once idle
-#   offline -> solid COLOR_DISK_UNAVAIL (red), stays until the daemon restarts
-#
-# The color is only written when the state changes, so a steadily busy disk
-# causes no extra I2C traffic beyond the blink itself.
-# ---------------------------------------------------------------------------
-declare -A diskio_data_rw led_state
+declare -A diskio_data_rw led_state idle_polls
 for led in "${!devices[@]}"; do
   diskio_data_rw[$led]="$(cat "/sys/block/${devices[$led]}/stat" 2>/dev/null)"
   led_state[$led]=idle
+  idle_polls[$led]=0
 done
+net_idle_polls=0
+
+NET_LED=""
+led_exists netdev && [[ -n "${INTERFACE}" ]] && NET_LED=netdev
+net_color=""
+net_bytes=""
+next_net_check=0
 
 log "Info: started, monitoring ${#devices[@]} disk(s)"
 
 while true; do
+  # --- disks ---
   for led in "${!devices[@]}"; do
     [[ "${led_state[$led]}" == offline ]] && continue
     dev=${devices[$led]}
     if [[ ! -f "/sys/class/block/${dev}/stat" ]]; then
-      echo none > "/sys/class/leds/${led}/trigger" 2>/dev/null
-      echo "${COLOR_DISK_UNAVAIL}" > "/sys/class/leds/${led}/color" 2>/dev/null
-      echo "${BRIGHTNESS_DISK_LEDS}" > "/sys/class/leds/${led}/brightness" 2>/dev/null
+      if [[ "${BACKEND}" == kernel ]]; then
+        echo none > "/sys/class/leds/${led}/trigger" 2>/dev/null
+        led_color "${led}" "${COLOR_DISK_UNAVAIL}"
+        led_brightness "${led}" "${BRIGHTNESS_DISK_LEDS}"
+      else
+        led_color "${led}" "${COLOR_DISK_UNAVAIL}"
+        led_solid "${led}"
+      fi
       led_state[$led]=offline
       log "Error: Disk /dev/${dev} went offline at $(date +%Y-%m-%d' '%H:%M:%S)"
       continue
     fi
     diskio_new_rw="$(cat "/sys/block/${dev}/stat" 2>/dev/null)"
     if [[ "${diskio_data_rw[$led]}" != "${diskio_new_rw}" ]]; then
+      idle_polls[$led]=0
       if [[ "${led_state[$led]}" != active ]]; then
-        echo "${COLOR_DISK_ACTIVITY}" > "/sys/class/leds/${led}/color"
+        led_color "${led}" "${COLOR_DISK_ACTIVITY}"
+        [[ "${BACKEND}" == userspace ]] && led_blink "${led}" 100 100
         led_state[$led]=active
       fi
-      echo 1 > "/sys/class/leds/${led}/shot"
-    elif [[ "${led_state[$led]}" == active ]]; then
-      echo "${COLOR_DISK_HEALTH}" > "/sys/class/leds/${led}/color"
+      [[ "${BACKEND}" == kernel ]] && echo 1 > "/sys/class/leds/${led}/shot"
+    elif [[ "${led_state[$led]}" == active ]] && (( ++idle_polls[$led] >= HOLD_POLLS )); then
+      led_color "${led}" "${COLOR_DISK_HEALTH}"
+      [[ "${BACKEND}" == userspace ]] && led_solid "${led}"
       led_state[$led]=idle
     fi
     diskio_data_rw[$led]=${diskio_new_rw}
   done
+
+  # --- network ---
+  if [[ -n "${NET_LED}" ]]; then
+    if [[ ${SECONDS} -ge ${next_net_check} ]]; then
+      wanted="$(netdev_wanted_color)"
+      if [[ "${wanted}" != "${net_color}" ]]; then
+        led_color netdev "${wanted}"
+        net_color="${wanted}"
+      fi
+      next_net_check=$(( SECONDS + CHECK_NETDEV_INTERVAL ))
+    fi
+    if [[ "${BACKEND}" == userspace ]]; then
+      if [[ "$(cat "/sys/class/net/${INTERFACE}/carrier" 2>/dev/null)" != 1 ]]; then
+        led_off netdev
+        net_bytes=""
+        net_idle_polls=${HOLD_POLLS}
+      else
+        new_bytes="$(cat "/sys/class/net/${INTERFACE}/statistics/rx_bytes" "/sys/class/net/${INTERFACE}/statistics/tx_bytes" 2>/dev/null)"
+        if [[ -n "${net_bytes}" && "${new_bytes}" != "${net_bytes}" ]]; then
+          net_idle_polls=0
+          led_blink netdev 500 500
+        elif (( ++net_idle_polls >= HOLD_POLLS )); then
+          led_solid netdev
+        fi
+        net_bytes="${new_bytes}"
+      fi
+    fi
+  fi
+
   sleep "${LED_REFRESH_INTERVAL}"
 done

@@ -2,9 +2,9 @@
 <!DOCTYPE PLUGIN [
   <!ENTITY name        "ugreenleds-driver">
   <!ENTITY author      "Bigsease30">
-  <!ENTITY version     "2026.10.22">
-  <!ENTITY pkgversion  "2026.10.17b">
-  <!ENTITY md5         "d5c323c813fd09439ce4981bb10520ab">
+  <!ENTITY version     "2026.11.10">
+  <!ENTITY pkgversion  "2026.11.10">
+  <!ENTITY md5         "cc981270a2201d2e7ab3a715172f1495">
   <!ENTITY i2c-version "4.3">
   <!ENTITY i2c-md5     "779c835a2eb2e2ae65319f8de2d6a7d3">
   <!ENTITY gitURL      "https://raw.githubusercontent.com/&author;/unraid-&name;/main">
@@ -17,6 +17,13 @@
 <PLUGIN  name="&name;" author="&author;" version="&version;" pluginURL="&pluginURL;" min="7.0.0" icon="lightbulb-o" support="https://github.com/&author;/unraid-&name;/issues">
 
 <CHANGES>
+
+###2026.11.10
+- LEDs no longer stop working after an Unraid update: when no kernel module exists for the running kernel, the plugin now drives the LEDs directly over I2C with i2c-tools (userspace mode) - no custom kernel module needed
+- Userspace mode sends the controller byte-for-byte the same commands as the kernel driver
+- New setting LED_BACKEND: auto (default: kernel module if available, otherwise userspace), kernel, or userspace
+- Disk/network activity indication is held for ACTIVITY_HOLD seconds (default 1) so bursty I/O shows a steady blink
+- Kernel modules for Unraid 7.3.5 and 7.4.0 (kernel 6.18.60-Unraid)
 
 ###2026.10.22
 - Kernel module for Unraid 7.3.4 (kernel 6.18.58-Unraid)
@@ -86,16 +93,16 @@ KMOD_DIR="&packages;/${KERNEL_V}"
 KMOD_PKG="ugreen_leds-${KERNEL_V//-/_}-x86_64-1.txz"
 KMOD_URL="&gitURL;/packages/kmod/${KERNEL_V}"
 
-no_module() {
+HAVE_KMOD=0
+
+use_userspace() {
   echo
   echo "-------------------------------------------------------------------------------"
-  echo " No UGREEN LED kernel module is available yet for kernel ${KERNEL_V}."
-  echo " The plugin is installed but the LEDs will not be driven."
-  echo " Build one with source/build-kmod.sh (see README) or wait for an update."
+  echo " No UGREEN LED kernel module is available for kernel ${KERNEL_V} (yet)."
+  echo " Using userspace LED control instead - the LEDs work without the module."
   echo "-------------------------------------------------------------------------------"
   echo
-  logger -t ugreen-leds "No led-ugreen module available for kernel ${KERNEL_V}"
-  exit 0
+  logger -t ugreen-leds "No led-ugreen module for kernel ${KERNEL_V}, using userspace LED control"
 }
 
 mkdir -p "${KMOD_DIR}"
@@ -110,26 +117,26 @@ done
 # fetch the module for the running kernel (short timeouts: this also runs at boot)
 if [ ! -f "${KMOD_DIR}/${KMOD_PKG}" ]; then
   echo "-----------Downloading UGREEN LED kernel module for ${KERNEL_V}-----------"
-  if ! wget -q -T 15 -t 2 -O "${KMOD_DIR}/${KMOD_PKG}" "${KMOD_URL}/${KMOD_PKG}" ; then
-    rm -f "${KMOD_DIR}/${KMOD_PKG}"
-    no_module
-  fi
-  if ! wget -q -T 15 -t 2 -O "${KMOD_DIR}/${KMOD_PKG}.md5" "${KMOD_URL}/${KMOD_PKG}.md5" ; then
+  if ! wget -q -T 15 -t 2 -O "${KMOD_DIR}/${KMOD_PKG}" "${KMOD_URL}/${KMOD_PKG}" || \
+     ! wget -q -T 15 -t 2 -O "${KMOD_DIR}/${KMOD_PKG}.md5" "${KMOD_URL}/${KMOD_PKG}.md5" ; then
     rm -f "${KMOD_DIR}/${KMOD_PKG}" "${KMOD_DIR}/${KMOD_PKG}.md5"
-    no_module
   fi
 fi
 
-if [ "$(md5sum "${KMOD_DIR}/${KMOD_PKG}" | awk '{print $1}')" != "$(awk '{print $1}' "${KMOD_DIR}/${KMOD_PKG}.md5" 2>/dev/null)" ]; then
-  echo "-----ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR - ERROR------"
-  echo "-----------------------CHECKSUM ERROR on kernel module--------------------------"
-  rm -f "${KMOD_DIR}/${KMOD_PKG}" "${KMOD_DIR}/${KMOD_PKG}.md5"
-  no_module
+if [ -f "${KMOD_DIR}/${KMOD_PKG}" ]; then
+  if [ "$(md5sum "${KMOD_DIR}/${KMOD_PKG}" | awk '{print $1}')" == "$(awk '{print $1}' "${KMOD_DIR}/${KMOD_PKG}.md5" 2>/dev/null)" ]; then
+    HAVE_KMOD=1
+  else
+    echo "-----------------------CHECKSUM ERROR on kernel module--------------------------"
+    rm -f "${KMOD_DIR}/${KMOD_PKG}" "${KMOD_DIR}/${KMOD_PKG}.md5"
+  fi
 fi
+[ "${HAVE_KMOD}" == "1" ] || use_userspace
 
 # default settings
 if [ ! -f "&plugin;/settings.cfg" ]; then
   cat &gt; "&plugin;/settings.cfg" &lt;&lt;'EOF'
+LED_BACKEND="auto"
 MAPPING_METHOD="ata"
 DISK_SERIAL="SN1 SN2 SN3 SN4"
 COLOR_DISK_HEALTH="255 255 255"
@@ -137,6 +144,7 @@ COLOR_DISK_ACTIVITY="0 255 0"
 BRIGHTNESS_DISK_LEDS="255"
 COLOR_DISK_UNAVAIL="255 0 0"
 LED_REFRESH_INTERVAL="0.5"
+ACTIVITY_HOLD="1"
 CHECK_DISK_ONLINE_INTERVAL="5"
 CHECK_GATEWAY_CONNECTIVITY="true"
 COLOR_NETDEV_NORMAL="255 165 0"
@@ -156,11 +164,17 @@ else
   # 10 GbE default changed from white to blue; only touch it if it is still the old default
   sed -i 's/^COLOR_NETDEV_LINK_10000="255 255 255"$/COLOR_NETDEV_LINK_10000="0 0 255"/' "&plugin;/settings.cfg"
   grep -q '^COLOR_DISK_ACTIVITY=' "&plugin;/settings.cfg" || echo 'COLOR_DISK_ACTIVITY="0 255 0"' &gt;&gt; "&plugin;/settings.cfg"
+  grep -q '^LED_BACKEND=' "&plugin;/settings.cfg" || echo 'LED_BACKEND="auto"' &gt;&gt; "&plugin;/settings.cfg"
+  grep -q '^ACTIVITY_HOLD=' "&plugin;/settings.cfg" || echo 'ACTIVITY_HOLD="1"' &gt;&gt; "&plugin;/settings.cfg"
 fi
 
 # install the module package (always, so a rebuilt module replaces an older one)
-/sbin/installpkg "${KMOD_DIR}/${KMOD_PKG}" &gt;/dev/null
-/sbin/depmod -a
+if [ "${HAVE_KMOD}" == "1" ]; then
+  /sbin/installpkg "${KMOD_DIR}/${KMOD_PKG}" &gt;/dev/null
+  /sbin/depmod -a
+fi
+# make sure the i2c-tools library is in the loader cache (userspace mode uses i2cset/i2cget)
+/sbin/ldconfig 2&gt;/dev/null
 
 # kill switch
 if [ -f "&plugin;/disabled" ]; then

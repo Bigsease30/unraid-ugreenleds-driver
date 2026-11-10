@@ -17,6 +17,14 @@ https://raw.githubusercontent.com/Bigsease30/unraid-ugreenleds-driver/main/ugree
 2. The kernel module was downloaded from ich777's GitHub releases, one build per kernel. Those stop at `6.18.45-Unraid`; Unraid 7.3.3 runs `6.18.54-Unraid`, so there is nothing to download.
 3. Some of the later prebuilt modules were compiled with a different kernel config than Unraid ships (`CONFIG_LEDS_BRIGHTNESS_HW_CHANGED`). The module loads, but `struct led_classdev` is 16 bytes larger in the real kernel, which corrupts the driver's data and hard-locks the NAS ([miskcoo#129](https://github.com/miskcoo/ugreen_leds_controller/issues/129)). That is the "server hangs / loses network" report people saw.
 
+## Unraid updates no longer break the LEDs
+
+Every Unraid release that changes the kernel needs a newly built `led-ugreen` kernel module, and until one exists the old plugin left the LEDs dead (stuck on the NAS's default colors).
+
+Since 2026.11.10 the plugin has a **userspace mode**: it drives the LED controller directly over I²C with `i2cset`/`i2cget` through Unraid's stock `i2c-dev` and `i2c-i801` modules. It needs no custom kernel module at all, so it keeps working on any future kernel. It sends the controller byte-for-byte the same commands as the kernel driver (verified against both the kernel driver and upstream's `ugreen_leds_cli`).
+
+With the default `LED_BACKEND="auto"` the plugin uses the kernel module when one exists for the running kernel and falls back to userspace mode otherwise. Set `LED_BACKEND="userspace"` to never use the kernel module.
+
 ## What this fork changes
 
 - No upper version cap.
@@ -39,6 +47,7 @@ DX4600, DX4700, DXP2800, DXP4800 (incl. Plus/Pro), DXP6800, DXP8800, DXP480T (st
 
 | Key | Default | Meaning |
 |---|---|---|
+| `LED_BACKEND` | `auto` | `auto` (kernel module if available, else userspace), `kernel`, or `userspace` |
 | `MAPPING_METHOD` | `ata` | `ata`, `hctl` or `serial` |
 | `DISK_SERIAL` | `SN1 SN2 SN3 SN4` | Serials in bay order (only for `serial`) |
 | `COLOR_DISK_HEALTH` | `255 255 255` | Healthy, idle disk (solid) |
@@ -46,6 +55,7 @@ DX4600, DX4700, DXP2800, DXP4800 (incl. Plus/Pro), DXP6800, DXP8800, DXP480T (st
 | `COLOR_DISK_UNAVAIL` | `255 0 0` | Disk went offline |
 | `BRIGHTNESS_DISK_LEDS` | `255` | 0–255 |
 | `LED_REFRESH_INTERVAL` | `0.5` | Disk activity poll (s) |
+| `ACTIVITY_HOLD` | `1` | Keep the activity blink this many seconds after the last I/O |
 | `CHECK_DISK_ONLINE_INTERVAL` | `5` | Disk presence poll (s) |
 | `CHECK_GATEWAY_CONNECTIVITY` | `true` | Ping the gateway, red if unreachable |
 | `COLOR_NETDEV_NORMAL` | `255 165 0` | Unknown link speed |
