@@ -13,7 +13,7 @@ on:
         description: "Optional direct URL to the unRAIDServer-*.zip (needed for betas/RCs not in the stable list)"
         required: false
   schedule:
-    - cron: "17 6 * * 1"
+    - cron: "17 6 * * *"
 
 permissions:
   contents: write
