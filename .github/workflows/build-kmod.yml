@@ -22,7 +22,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Pick Unraid version
         id: ver
@@ -46,7 +46,7 @@ jobs:
 
       - name: Build
         if: steps.ver.outputs.skip != 'true'
-        run: sudo WORK="$RUNNER_TEMP/kmod" ./source/build-kmod.sh "${{ steps.ver.outputs.version }}" "${{ github.event.inputs.zip_url }}"
+        run: sudo WORK="$RUNNER_TEMP/kmod" bash ./source/build-kmod.sh "${{ steps.ver.outputs.version }}" "${{ github.event.inputs.zip_url }}"
 
       - name: Commit package
         if: steps.ver.outputs.skip != 'true'
